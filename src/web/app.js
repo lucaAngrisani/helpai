@@ -149,12 +149,19 @@ async function renderTree() {
     el.onclick = () => { selectedFile = el.dataset.file; showFile(el.dataset.file); };
   });
   await updateNewSpecButton();
+  await updateInitButton();
 }
 
 function onDirClick(dir) {
   selectedDir = dir;
   if (expanded.has(dir)) expanded.delete(dir); else expanded.add(dir);
   renderTree();
+}
+
+async function updateInitButton() {
+  const btn = $('btn-init');
+  const project = await api('GET', '/api/project');
+  btn.hidden = project.initDone === true;
 }
 
 async function updateNewSpecButton() {
@@ -465,6 +472,24 @@ async function decide(runId, keep) {
     $('align-msg').textContent = e.message;
   }
 }
+
+$('btn-init').onclick = async () => {
+  try {
+    const plan = await api('GET', '/api/init/plan');
+    if (plan.plan.length === 0) {
+      $('align-msg').textContent = 'nessuna cartella da inizializzare: tutte hanno già uno .helpai.md';
+      return;
+    }
+    const list = plan.plan.map((p) => `- ${p.specRel}`).join('\n');
+    if (!confirm(`Creo ${plan.plan.length} .helpai.md e li riempio dal codice (code→spec), figli prima dei padri:\n${list}\n\nProcedere?`)) return;
+    const res = await api('POST', '/api/init', { mode: $('mode').value });
+    $('align-msg').textContent = `init avviato (${$('mode').value})`;
+    runTask = 'code-to-spec';
+    attachRun(res.runId);
+  } catch (e) {
+    $('align-msg').textContent = e.message;
+  }
+};
 
 $('btn-rescan').onclick = async () => {
   await api('POST', '/api/project/rescan');

@@ -8,7 +8,8 @@ import fastifyStatic from '@fastify/static';
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'web');
 import { analyzeProject, defaultReadSpec } from '../core/analyze.js';
 import { buildContext } from '../core/context.js';
-import { alignSpec, BlockingValidationError } from '../core/runner.js';
+import { alignSpec, BlockingValidationError, type RunResult } from "../core/runner.js";
+import { initProject, planInit } from '../core/init.js';
 import { defaultResolver } from '../core/resolver.js';
 import { readHistory, loadState, statusOf, computeFingerprint } from '../core/state.js';
 import { compareFiles } from '../core/diff.js';
@@ -181,6 +182,45 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
     return { path: relPath, binary: false, content: buf.toString('utf8') };
   });
 
+  // GET /api/init/plan — cartelle senza .helpai.md, in ordine di documentazione (figli prima dei padri)
+  app.get('/api/init/plan', async (_req, reply) => {
+    if (!root) return notConfigured(reply);
+    return { plan: await planInit(root) };
+  });
+
+  // POST /api/init — crea gli spec mancanti e li riempie con code-to-spec in background.
+  // Stessi gate di reverse-align: harness verificato. Il run è unico per il progetto.
+  app.post<{ Body: { mode?: string } }>('/api/init', async (req, reply) => {
+    if (!root) return notConfigured(reply);
+    const cfg = await store.load();
+    if (!cfg.harnessTestedOk) {
+      return reply.code(409).send({ error: 'harness non verificato: esegui il test dell harness prima di inizializzare' });
+    }
+    const mode = req.body?.mode ?? 'yolo';
+    if (mode !== 'yolo' && mode !== 'ctrl') return reply.code(400).send({ error: 'mode non valida' });
+    const runRoot = root;
+    const rec = runs.create('init', mode);
+    void (async () => {
+      try {
+        const res = await initProject(runRoot, {
+          mode,
+          harness: cfg.harnessCommand ? new CommandHarness({ command: cfg.harnessCommand }) : opts.harness!,
+          contract: 'files',
+          timeoutMs: opts.timeoutMs,
+          readSpec,
+          onLog: (line) => runs.log(rec.id, line),
+          onProgress: (e, i, n) => runs.log(rec.id, `[init] ${i + 1}/${n} ${e.specRel}`),
+          approve: mode === 'ctrl' ? (d) => runs.requestApproval(rec.id, d) : undefined,
+        });
+        runs.log(rec.id, `[init] creati ${res.created.length} spec, documentate ${res.documented.length}`);
+        runs.finish(rec.id, res.documented[res.documented.length - 1]?.result ?? emptyResult(mode));
+      } catch (err) {
+        runs.fail(rec.id, err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return { runId: rec.id };
+  });
+
   // GET /api/project — stato generale, grafo, errori
   app.get('/api/project', async (_req, reply) => {
     if (!root) return notConfigured(reply);
@@ -190,6 +230,7 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
     for (const s of a.specs) nodes.push(await nodeView(rel(s.specPath), a.graph, a.errors, state));
     const counts = { total: nodes.length, synced: 0, stale: 0, error: 0, never: 0 };
     for (const n of nodes) counts[n.status]++;
+    // counts è calcolato come in projectStatus (src/core/status.ts)
     return {
       rootPath: root,
       counts,
@@ -197,6 +238,8 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
       edges: a.specs.flatMap((s) => a.graph.upstream(s.specPath).map((u) => ({ from: rel(u), to: rel(s.specPath) }))),
       errors: a.errors.map((e) => ({ ...e, paths: e.paths.map((p) => rel(p)) })),
       stateVersion: state.version,
+      // init già eseguito: lo state registra almeno una spec con un run
+      initDone: Object.keys(state.specs).length > 0,
     };
   });
 
@@ -339,4 +382,9 @@ export async function buildServer(opts: ServerOptions): Promise<FastifyInstance>
   });
 
   return app;
+}
+
+/** Risultato neutro per i run che non applicano modifiche (es. init su progetto già documentato). */
+function emptyResult(mode: 'yolo' | 'ctrl'): RunResult {
+  return { specRel: '', mode, applied: [], reverted: [], harnessExitCode: 0, historyId: '' };
 }

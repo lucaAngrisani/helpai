@@ -14,6 +14,8 @@ import {
 } from '../core/runner.js';
 import { loadState, type ProjectState } from '../core/state.js';
 import { isSpecFileName } from '../core/scanner.js';
+import { initProject, planInit } from '../core/init.js';
+import { projectStatus } from '../core/status.js';
 
 /**
  * CLI HelpAI. Usa le stesse funzioni e la stessa config della Web UI.
@@ -28,10 +30,12 @@ import { isSpecFileName } from '../core/scanner.js';
 export const USAGE = `Uso:
   helpai gencode [--yolo] [--yes]     genera il codice della cartella corrente dalla sua spec
   helpai gendoc  [--yolo] [--yes]     genera la spec della cartella corrente dal codice
+  helpai init [--ctrl] [--yes]        crea .helpai.md mancanti e li riempie dal codice (code→spec); --yes salta la conferma
   helpai config show                  mostra rootPath e harness
   helpai config root <percorso>       imposta il rootPath del progetto
   helpai config harness <comando>     imposta il comando harness (usa {prompt} per il prompt)
   helpai config harness-test          esegue il test dell'harness
+  helpai check [--strict]             CI: exit 1 se una spec è stale/error o c'è un errore di validazione
 
 Opzioni: --yolo applica senza conferma per ogni file (default CTRL);
          --yes non chiede conferma se codice o doc esistono già.
@@ -45,7 +49,9 @@ export type ParsedArgs =
   | { kind: 'config-show' }
   | { kind: 'config-root'; value: string | undefined }
   | { kind: 'config-harness'; value: string | undefined }
-  | { kind: 'config-harness-test' };
+  | { kind: 'config-harness-test' }
+  | { kind: 'init'; mode: 'yolo' | 'ctrl'; yes: boolean }
+  | { kind: 'check'; strict: boolean };
 
 export function parseArgs(argv: string[]): ParsedArgs {
   if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
@@ -53,6 +59,16 @@ export function parseArgs(argv: string[]): ParsedArgs {
   }
   const [cmd, ...rest] = argv;
   if (cmd === 'config') return parseConfig(rest);
+  if (cmd === 'check') {
+    const bad = rest.find((a) => a !== '--strict');
+    if (bad) return { kind: 'help', error: `opzione sconosciuta: ${bad}` };
+    return { kind: 'check', strict: rest.includes('--strict') };
+  }
+  if (cmd === 'init') {
+    const bad = rest.find((a) => !['--yolo', '--ctrl', '--yes', '-y'].includes(a));
+    if (bad) return { kind: 'help', error: `opzione sconosciuta: ${bad}` };
+    return { kind: 'init', mode: rest.includes('--ctrl') ? 'ctrl' : 'yolo', yes: rest.includes('--yes') || rest.includes('-y') };
+  }
   if (cmd !== 'gencode' && cmd !== 'gendoc') return { kind: 'help', error: `comando sconosciuto: ${cmd}` };
 
   const known = new Set(['--yolo', '--yes', '-y']);
@@ -264,6 +280,75 @@ async function runAlign(task: RunTask, yolo: boolean, yes: boolean, deps: CliDep
   }
 }
 
+/**
+ * `helpai check`: stato di ogni spec come nella Web UI (projectStatus).
+ * Exit 1 se una spec è stale o error, o se ci sono errori di validazione.
+ * Con --strict anche le spec "never" (mai allineate) falliscono.
+ */
+async function runCheck(strict: boolean, deps: CliDeps): Promise<number> {
+  const cfg = await new ConfigStore(path.join(deps.dataDir, 'config.json')).load();
+  if (!cfg.rootPath) {
+    deps.err('rootPath non configurato: usa helpai config root <percorso>');
+    return 1;
+  }
+  const st = await projectStatus(path.resolve(cfg.rootPath));
+  for (const e of st.errors) deps.err(`[errore] ${e.code}: ${e.message}`);
+  for (const s of st.specs) deps.out(`${s.status.padEnd(7)} ${s.specRel}`);
+  deps.out(`totale ${st.counts.total}: sincronizzate ${st.counts.synced}, stale ${st.counts.stale}, errore ${st.counts.error}, mai allineate ${st.counts.never}`);
+  const bad = st.counts.stale + st.counts.error + st.errors.length;
+  const never = strict ? st.counts.never : 0;
+  if (bad + never > 0) {
+    deps.err(`check fallito: ${bad} spec non valide${never ? `, ${never} mai allineate` : ''}`);
+    return 1;
+  }
+  deps.out('check ok');
+  return 0;
+}
+
+async function runInit(mode: 'yolo' | 'ctrl', yes: boolean, deps: CliDeps): Promise<number> {
+  const cfg = await new ConfigStore(path.join(deps.dataDir, 'config.json')).load();
+  if (!cfg.rootPath) {
+    deps.err('rootPath non configurato: usa helpai config root <percorso>');
+    return 1;
+  }
+  const root = path.resolve(cfg.rootPath);
+  let harness: CodingHarness;
+  if (deps.harness) harness = deps.harness;
+  else {
+    if (!cfg.harnessCommand || !cfg.harnessTestedOk) {
+      deps.err('harness non verificato: usa helpai config harness <comando> poi helpai config harness-test');
+      return 1;
+    }
+    harness = new CommandHarness({ command: cfg.harnessCommand });
+  }
+  const plan = await planInit(root);
+  if (plan.length === 0) {
+    deps.out('nessuna cartella da inizializzare: tutte hanno già uno .helpai.md');
+    return 0;
+  }
+  deps.out(`[helpai] init: ${plan.length} .helpai.md da creare (figli prima dei padri), modalità ${mode}`);
+  for (const p of plan) deps.out(`  - ${p.specRel}`);
+  if (!yes && !(await deps.confirm('Procedere? [s/N] '))) {
+    deps.out('annullato');
+    return 0;
+  }
+  try {
+    const res = await initProject(root, {
+      mode,
+      harness,
+      contract: 'files',
+      onLog: (l) => deps.out(l),
+      onProgress: (e, i, n) => deps.out(`[init] ${i + 1}/${n} ${e.specRel}`),
+      approve: mode === 'ctrl' ? deps.approve : undefined,
+    });
+    deps.out(`[init] creati ${res.created.length} spec, documentate ${res.documented.length}`);
+    return 0;
+  } catch (err) {
+    deps.err(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+}
+
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const parsed = parseArgs(argv);
   if (parsed.kind === 'help') {
@@ -276,6 +361,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
     return 0;
   }
   if (parsed.kind === 'align') return runAlign(parsed.task, parsed.yolo, parsed.yes, deps);
+  if (parsed.kind === 'init') return runInit(parsed.mode, parsed.yes, deps);
+  if (parsed.kind === 'check') return runCheck(parsed.strict, deps);
   return runConfig(parsed, deps);
 }
 
