@@ -6,6 +6,9 @@
   "engines": {
     "node": ">=20"
   },
+  "bin": {
+    "helpai": "dist/cli/main.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "HELPAI_PORT=4321 && node dist/server/main.js",
