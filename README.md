@@ -1,61 +1,208 @@
 # HelpAI
 
-Strumento locale che governa la coerenza tra le specifiche `*.helpai.md` di un repository e il codice delle sue cartelle. Analizza il progetto, valida le spec, costruisce il grafo delle dipendenze e avvia l'allineamento Spec → Code tramite un harness AI.
+**Le tue specifiche non invecchiano più da sole.**
 
-## Avvio
+HelpAI tiene allineate tra loro le **specifiche** (`*.helpai.md`) di un repository e il **codice** delle sue cartelle. Ogni cartella può avere una spec che descrive cosa deve fare; HelpAI la confronta con il codice, segnala quello che è fuori sincronia e, con un comando, fa lavorare un agente AI per riportare codice e documentazione in pari.
+
+Funziona in locale, sul tuo repository, e si usa in due modi: una **Web UI** per esplorare il progetto e una **CLI** per scripting e pipeline CI. Entrambe usano le stesse funzioni e la stessa configurazione.
+
+---
+
+## Cosa fa
+
+- **Mappa il progetto.** Scansiona le cartelle, trova le spec, costruisce il grafo delle dipendenze tra spec (una spec può linkare quelle dei figli o di altre cartelle).
+- **Valida.** Segnala spec duplicate in una cartella, link rotti, dipendenze circolari.
+- **Dice cosa è fuori sincronia.** Ogni spec è `synced`, `stale` (il codice è cambiato dopo l'ultimo allineamento), `error` o `never` (mai allineata).
+- **Genera codice dalla spec** (Spec → Code): `gencode` o il pulsante nella Web UI.
+- **Genera la spec dal codice** (Code → Spec): `gendoc`, oppure `helpai init` per documentare un progetto che non ne ha.
+- **Si ferma se sbagli.** Non parte se l'harness non è verificato o se la spec ha errori; in modalità CTRL ti chiede conferma per ogni file.
+- **Si contiene.** Un run può modificare solo la cartella della spec: tutto il resto viene annullato.
+- **Storico.** Ogni run è registrato; gli ultimi 3 run per spec sono consultabili con il confronto.
+
+## Come funziona
+
+1. **Scansione.** HelpAI legge la cartella di progetto (`rootPath`), ignora le directory tipiche (`node_modules`, `.git`, ecc.) e trova tutti i file `*.helpai.md`.
+2. **Grafo.** Ogni spec può linkare altre spec con un link Markdown relativo, es. `[songs](./songs/.helpai.md)`. HelpAI costruisce il grafo e rileva errori.
+3. **Stato.** Per ogni spec confronta il fingerprint del codice con quello salvato all'ultimo allineamento in `<progetto>/.helpai/state.json`.
+4. **Allineamento.** Un run costruisce il contesto della cartella (spec, codice, spec figlie) e lo invia all'harness. La risposta è una proposta di file; HelpAI la applica secondo la modalità scelta.
+5. **Harness.** L'agente è un comando esterno. Oggi HelpAI è pensato per **Hermes**, eseguito in Docker: `docker compose exec -T hermes-agent hermes chat -Q -q <prompt>`.
+
+### Modalità di applicazione
+
+| Modalità | Comportamento |
+|---|---|
+| **YOLO** | Applica tutto senza conferme. Annulla solo ciò che è fuori dal perimetro della cartella. |
+| **CTRL** | Ti mostra ogni file proposto e chiede approvazione. I file rifiutati vengono ripristinati. |
+
+### Regole di sicurezza
+
+- Lo Spec → Code è bloccato finché l'harness non è **verificato** (`helpai config harness-test`). Ogni cambio di comando richiede un nuovo test.
+- L'allineamento è bloccato se la spec o le sue basi hanno errori di validazione.
+- `gencode` e `gendoc` chiedono conferma se esiste già un run o una doc con contenuto (salvo `--yes`).
+
+---
+
+## Installazione
+
+Requisiti: **Node.js 20+** e, per l'harness, Docker con il servizio `hermes-agent`.
 
 ```bash
+git clone <questo-repo> helpai
+cd helpai
 npm install
 npm run build
+```
+
+Per avere il comando `helpai` nel terminale:
+
+```bash
+npm link
+helpai --help
+```
+
+## Avvio della Web UI
+
+```bash
 npm start            # oppure: node dist/server/main.js
 ```
 
-Apri `http://127.0.0.1:4321`.
+Apri `http://127.0.0.1:4321`. Al primo avvio chiede il percorso assoluto del progetto da analizzare. La porta si cambia con `HELPAI_PORT`.
 
-## Configurazione del progetto target
+Il progetto target **non** si passa all'avvio: si configura dalla UI o dalla CLI (vedi sotto). Finché non è impostato, gli endpoint di progetto rispondono `409`.
 
-Il progetto da analizzare **non** si passa all'avvio. Al primo avvio la Web UI chiede il percorso assoluto della cartella del progetto (`rootPath`); il valore viene salvato in `data/config.json` e può essere cambiato in qualsiasi momento dalla UI (il cambio è rifiutato mentre un run è attivo).
+---
 
-API equivalenti:
+## La CLI
+
+La CLI è un'alternativa alla Web UI, pensata per terminale, script e CI. Chiama le **stesse funzioni** della UI (`alignSpec` per la generazione, `projectStatus` per lo stato) e legge la **stessa configurazione**: quello che imposti da una parte vale anche dall'altra.
+
+### Configurazione (una volta sola)
 
 ```bash
-curl -s http://127.0.0.1:4321/api/config
-curl -s -X PUT http://127.0.0.1:4321/api/config -H 'content-type: application/json' -d '{"rootPath":"/abs/path/al/progetto"}'
+helpai config root /percorso/assoluto/al/progetto
+helpai config harness 'docker compose -f /percorso/docker-compose.yml exec -T hermes-agent hermes chat -Q -q {prompt}'
+helpai config harness-test     # deve rispondere OK
+helpai config show             # verifica la configurazione
 ```
 
-Finché `rootPath` non è configurato, gli endpoint di progetto rispondono `409`.
+- `{prompt}` è il segnaposto che HelpAI sostituisce con il prompt.
+- Ogni cambio di harness azzera il test: ripeti `harness-test` prima di generare codice.
 
-## Harness Hermes
+### Documentare un progetto che non ha spec: `init`
 
-Configurazione dalla Web UI (pannello "Harness Hermes"):
+```bash
+helpai init            # mostra il piano e chiede conferma
+helpai init --yes      # per script: nessuna conferma
+```
 
-- **docker-compose.yml**: percorso assoluto al file di Hermes (es. `/home/lucart/hermes/docker-compose.yml`).
-- **Modello**: stringa libera. Vuoto = `default` (nessun flag `-m`, si usa il default di Hermes).
-- **Testa harness**: esegue `hermes chat -Q -q "Rispondi solo con la parola OK"` nel container `hermes-agent`. Se la risposta contiene `OK`, l'harness è verificato.
+`init` crea un `.helpai.md` in ogni cartella che ne è priva e lo riempie dal codice (Code → Spec). Lavora **dal basso verso l'alto**: prima le cartelle figlie, poi i padri, così ogni spec linka quelle già documentate. Le spec esistenti non vengono toccate: una cartella con `.helpai.md` viene saltata. Rieseguirlo non fa nulla se non ci sono cartelle da inizializzare.
 
-Lo Spec→Code è bloccato finché l'harness non è verificato. Ogni modifica di modello o compose richiede un nuovo test.
+### Generare codice da una spec: `gencode`
 
-Comando eseguito da HelpAI: `docker compose -f <compose> exec -T hermes-agent hermes chat -Q [-m <modello>] -q <prompt>`.
+Lavora sulla **cartella corrente**: legge la sua spec e produce il codice.
+
+```bash
+cd src/app/models/song
+helpai gencode              # modalità CTRL: approva file per file
+helpai gencode --yolo       # applica senza conferme (fuori perimetro annullato)
+helpai gencode --yolo --yes # non chiede conferma se esiste già codice o un run
+```
+
+### Documentare una cartella dal codice: `gendoc`
+
+```bash
+cd src/app/models/song
+helpai gendoc --yolo --yes  # riscrive la spec dal codice della cartella
+```
+
+`gendoc` chiede conferma se la doc esiste già con contenuto (salvo `--yes`).
+
+### Controllo per CI: `check`
+
+```bash
+helpai check           # exit 1 se una spec è stale/error o c'è un errore di validazione
+helpai check --strict  # exit 1 anche per le spec mai allineate
+```
+
+Stampa lo stato di ogni spec (`synced`, `stale`, `error`, `never`) e un riepilogo. Non modifica nulla. Esempio in una pipeline:
+
+```yaml
+- run: npm ci && npm run build && npm link
+- run: helpai check --strict
+```
+
+### Riferimento rapido
+
+| Comando | Cosa fa | Exit code |
+|---|---|---|
+| `helpai gencode [--yolo] [--yes]` | Spec → Code nella cartella corrente | 0 ok, ≠0 errore o annullato |
+| `helpai gendoc [--yolo] [--yes]` | Code → Spec nella cartella corrente | 0 ok, ≠0 errore o annullato |
+| `helpai init [--ctrl] [--yes]` | Crea e documenta le spec mancanti | 0 ok, ≠0 errore o annullato |
+| `helpai config show` | Mostra rootPath e harness | 0 |
+| `helpai config root <percorso>` | Imposta il progetto | 0 ok, ≠0 percorso non valido |
+| `helpai config harness <comando>` | Imposta il comando harness | 0 |
+| `helpai config harness-test` | Verifica l'harness | 0 verificato, ≠0 no |
+| `helpai check [--strict]` | Controllo stato per CI | 0 ok, 1 fallito |
+
+Opzioni: `--yolo` applica senza conferma per ogni file (default CTRL); `--yes` salta le conferme di sovrascrittura.
+
+---
+
+## Web UI
+
+- **Esplora**: albero delle cartelle con lo stato di ogni spec e il grafo dei link.
+- **Nuova spec**: crea un `.helpai.md` in una cartella (il pulsante è disattivato se già presente).
+- **Init progetto**: crea e documenta le spec mancanti. Compare solo se l'init non è mai stato eseguito (controllo su `state.json`).
+- **Harness**: configura e verifica il comando dell'agente.
+- **Allineamento**: avvia Spec → Code in YOLO o CTRL e segue il log in tempo reale.
+
+---
 
 ## Variabili d'ambiente
 
 | Variabile | Default | Significato |
 |---|---|---|
-| `HELPAI_PORT` | `4321` | Porta HTTP (bind su 127.0.0.1) |
-| `HELPAI_DATA_DIR` | `./data` | Dove vive `config.json` (rootPath) |
-| `HELPAI_HARNESS` | `mock` | `mock` oppure `cli` |
-| `HELPAI_HARNESS_CMD` | — | Comando dell'harness CLI (solo con `cli`) |
-| `HELPAI_HARNESS_ARGS` | — | Argomenti, separati da spazio |
+| `HELPAI_PORT` | `4321` | Porta HTTP della Web UI (bind su 127.0.0.1) |
+| `HELPAI_DATA_DIR` | `./data` (CLI: `<repo>/data`) | Dove vive `config.json` (rootPath e harness), condiviso tra Web UI e CLI |
+| `HELPAI_HARNESS` | `mock` | `mock` oppure `cli` (harness di test, senza Docker) |
+| `HELPAI_HARNESS_CMD` | — | Comando dell'harness quando `HELPAI_HARNESS=cli` |
+| `HELPAI_HARNESS_ARGS` | — | Argomenti del comando, separati da spazio |
 
-## Regole principali
+Nota: la Web UI avviata con `npm start` legge `./data` rispetto alla cartella da cui parti; la CLI usa sempre `<repo>/data` salvo `HELPAI_DATA_DIR`. Per usare la stessa configurazione da entrambe, imposta `HELPAI_DATA_DIR` in modo esplicito.
+
+## Struttura di una spec
+
+Una spec è un file `.helpai.md` in una cartella, in Markdown libero. Per collegare le spec tra loro usa link Markdown relativi:
+
+```markdown
+# song
+
+Modello di una canzone: titolo, durata, testi.
+
+Dipende da:
+- [songs](./songs/.helpai.md)
+```
+
+Un `.helpai.md` per cartella. Il progetto `project-test/` nel repository è un esempio completo di spec collegate.
+
+---
+
+## Regole di validazione
 
 - Massimo un `.helpai.md` per cartella (`MULTIPLE_SPEC_FILES_IN_FOLDER`).
-- Link tra spec: risolti anche fuori dal progetto se raggiungibili; se non risolvibili → `BROKEN_SPEC_LINK`. Cicli → `CIRCULAR_SPEC_DEPENDENCY`.
-- L'allineamento è bloccato se la spec o le sue basi hanno errori.
-- Modifiche solo nella cartella della spec; il resto viene annullato dopo il run.
-- **YOLO**: applica senza conferme, annulla ciò che è fuori perimetro.
-- **CTRL**: chiede approvazione per ogni file; i rifiutati vengono ripristinati.
-- Stato in `<progetto>/.helpai/state.json`; storico degli ultimi 3 run in `<progetto>/.helpai/history/`.
+- Link tra spec risolti anche fuori dal progetto, se raggiungibili; altrimenti `BROKEN_SPEC_LINK`.
+- Dipendenze circolari: `CIRCULAR_SPEC_DEPENDENCY`.
+
+## Stato del progetto
+
+- [x] Core: scanner, parser, validatore, grafo
+- [x] Contesto, harness, YOLO/CTRL, stato, storico
+- [x] Backend API e configurazione dalla Web UI
+- [x] CLI: `gencode`, `gendoc`, `init`, `config`, `check`
+- [ ] Web UI: reverse-align (Code → Spec) non ancora disponibile dalla UI
+- [ ] Packaging Docker (vedi `docs/ROADMAP.md`)
+
+Limiti attuali: l'harness è Hermes via Docker; non è ancora previsto un adapter per altri agenti; la verifica visiva della Web UI va fatta a mano.
 
 ## API
 
@@ -63,27 +210,23 @@ Comando eseguito da HelpAI: `docker compose -f <compose> exec -T hermes-agent he
 |---|---|---|
 | GET | `/api/config` | rootPath corrente |
 | PUT | `/api/config` | imposta/cambia rootPath |
-| GET | `/api/project` | contatori, nodi, archi, errori |
+| GET | `/api/project` | contatori, nodi, archi, errori, `initDone` |
 | POST | `/api/project/rescan` | nuova scansione |
+| GET | `/api/init/plan` | cartelle da inizializzare |
+| POST | `/api/init` | esegue l'init (`{"mode":"yolo"\|"ctrl"}`) |
 | GET | `/api/specs/:id` | dettaglio nodo + contenuto (id URL-encoded) |
 | PUT | `/api/specs/:id` | salva la spec |
 | GET | `/api/specs/:id/history?a=&b=` | storico e confronto |
 | POST | `/api/specs/:id/align` | avvia Spec → Code (`{"mode":"yolo"\|"ctrl"}`), risponde 202 con `runId` |
 | POST | `/api/runs/:runId/decision` | approvazione CTRL (`{"keep":true\|false}`) |
 | GET | `/api/runs/:runId/stream` | SSE con log e stato del run |
-| POST | `/api/specs/:id/reverse-align` | Code → Spec: non ancora implementato (501) |
 
-## Stato del progetto
-
-- [x] M1 — Core Engine (scanner, parser, validatore, grafo)
-- [x] M2 — Context builder, harness, YOLO/CTRL, stato, storico
-- [x] M3 — Backend API, configurazione rootPath dalla Web UI
-- [ ] M4 — Web UI (vedi `docs/ROADMAP.md`)
-- [ ] M5 — Packaging Docker (vedi `docs/ROADMAP.md`)
-
-## Test
+## Sviluppo
 
 ```bash
 npm test          # Vitest
 npm run typecheck
+npm run build
 ```
+
+Documentazione di progetto: `docs/ROADMAP.md`.
